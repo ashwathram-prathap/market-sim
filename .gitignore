@@ -1,4 +1,23 @@
+# C++ / CMake
 build/
-.DS_Store
 compile_commands.json
 .cache/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+
+# Results and data (commit small summary tables only)
+results/raw/
+*.parquet
+*.h5
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
