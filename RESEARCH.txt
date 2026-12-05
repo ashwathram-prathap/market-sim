@@ -1,0 +1,564 @@
+MARKET-SIM | QUANTITATIVE RESEARCH AND IMPLEMENTATION NOTES
+===========================================================
+Scope: European equity options, pricing, market making, hedging, execution,
+portfolio risk and reproducible simulation. Version: 2026-12-04.
+This is a research specification and learning reference, not production trading
+software or evidence of real-world profitability. All examples are synthetic.
+
+CONTENTS
+1. Project architecture and conventions
+2. No-arbitrage and risk-neutral pricing
+3. Brownian motion and stochastic calculus
+4. Black-Scholes-Merton pricing and Greeks
+5. Implied volatility and volatility surfaces
+6. Heston dynamics and calibration
+7. Monte Carlo and Fourier pricing
+8. Order books, execution and market making
+9. Portfolio hedging and Greek-aware quoting
+10. Risk management and P&L attribution
+11. Simulator interface and experimental design
+12. Validation and development milestones
+13. Research bibliography
+
+1. PROJECT ARCHITECTURE AND CONVENTIONS
+---------------------------------------
+Goal: determine when better derivative pricing, inventory-sensitive quoting and
+hedging improve risk-adjusted performance after execution costs.
+
+Infrastructure: C++ order book, matching engine, event scheduler, Python bindings,
+backtester and Metal-accelerated Monte Carlo. Mathematical layer: reference
+Python pricers, Greeks, volatility calibration, market-making strategies, hedging,
+risk limits, statistical evaluation and model validation.
+
+Separate three environments:
+  - Physical market P: generates observable prices, order flow and future risk.
+  - Pricing model Q: produces discounted expected derivative payoffs.
+  - Strategy: sees only timestamped public observations and its own state/fills.
+Do not expose the simulator's latent variance or future prices to the strategy.
+Initially use an oracle-information experiment only as a separately labelled upper
+benchmark. A matching engine is not a market model: it needs independent order
+arrivals, cancellations, liquidity and an underlying-price process.
+
+Notation: S = underlying price; K = strike; t = current time; T = expiration;
+tau = T-t in years; r = continuous risk-free rate; d = continuous dividend yield
+(zero initially); sigma = annualized volatility in decimal units; v = sigma^2;
+V = option value per underlying share; m = contract multiplier; n = signed number
+of contracts (positive long); h = signed number of underlying shares.
+Use one documented day-count convention (e.g. ACT/365 for maturity) and explicitly
+map the market-event clock to annualized stochastic time. Distinguish trading-day
+volatility estimation from calendar maturity. Use dollars for cash, integer ticks
+for exchange prices, and integer lot sizes. Greeks must state their units.
+
+2. NO-ARBITRAGE AND RISK-NEUTRAL PRICING [1-3]
+---------------------------------------------
+European call payoff C_T=max(S_T-K,0); put payoff P_T=max(K-S_T,0).
+Profit differs from payoff because premiums, funding and trading costs matter.
+
+One-period binomial example: S0=100, Su=120, Sd=80, K=100, r=0.
+Call terminal payoffs are 20 and 0. Solve 120*Delta+B=20, 80*Delta+B=0.
+Delta=0.5 and B=-40; replication cost = 0.5*100-40=10. The actual probability
+of an up move is irrelevant to this arbitrage-free price in the complete model.
+
+For up/down multipliers u,D and step dt with no dividends:
+  p_Q=(exp(r*dt)-D)/(u-D),  D<exp(r*dt)<u.
+  V=exp(-r*dt)*(p_Q*V_up+(1-p_Q)*V_down).
+Cox-Ross-Rubinstein: u=exp(sigma*sqrt(dt)), D=1/u. With continuous dividends,
+replace r by r-d in p_Q, but discount at r. Work backwards from terminal payoff.
+
+General valuation (constant r, chosen equivalent martingale measure Q):
+  V_t=exp(-r*tau)*E_Q[payoff | information at t].
+Under P the stock has its actual drift mu; under Q its ex-dividend drift is r-d.
+Risk-neutral does not mean the real market expects the risk-free return.
+In an incomplete model such as Heston, the pricing measure must be specified or
+calibrated: no-arbitrage alone need not determine a unique option price.
+
+Put-call parity: C-P=S*exp(-d*tau)-K*exp(-r*tau).
+Bounds (European, constant rates and yields):
+  max(0,S*exp(-d*tau)-K*exp(-r*tau)) <= C <= S*exp(-d*tau).
+  max(0,K*exp(-r*tau)-S*exp(-d*tau)) <= P <= K*exp(-r*tau).
+These are useful validation tests and implied-volatility input checks.
+
+3. BROWNIAN MOTION AND STOCHASTIC CALCULUS
+-----------------------------------------
+Standard Brownian motion W has continuous paths, W_0=0, independent increments,
+W_t-W_s ~ Normal(0,t-s). Numerically, dW ~ sqrt(dt)*Z, Z~N(0,1).
+
+Geometric Brownian motion (GBM): dS=mu*S*dt+sigma*S*dW under P.
+Ito's lemma for dX=a*dt+b*dW and smooth f(t,X):
+  df=(f_t+a*f_x+0.5*b^2*f_xx)*dt+b*f_x*dW.
+The second derivative survives because Brownian quadratic variation is dt;
+(dW)^2=dt is shorthand for the stochastic calculus limit, not pointwise algebra.
+Applying Ito to log(S): dlog(S)=(mu-0.5*sigma^2)*dt+sigma*dW.
+Exact GBM transition:
+  S_next=S*exp((mu-0.5*sigma^2)*dt+sigma*sqrt(dt)*Z).
+Thus log returns are Gaussian and prices lognormal; the -sigma^2/2 term is the
+geometric-growth correction. Replace mu with r-d for Q pricing.
+For a European payoff under GBM, sample terminal prices directly; no path time
+stepping is needed unless simulating hedging or path-dependent payoffs.
+
+4. BLACK-SCHOLES-MERTON [1,2]
+-----------------------------
+Assumptions: GBM with constant sigma,r,d; frictionless continuous trading and
+borrowing/shorting; European exercise and no arbitrage.
+
+Derivation (d=0 initially): for V(S,t), Ito gives
+  dV=(V_t+mu*S*V_S+0.5*sigma^2*S^2*V_SS)*dt+sigma*S*V_S*dW.
+Hold one option and short Delta=V_S shares, financing rebalances through cash.
+Its local gain is dV-Delta*dS. The diffusion and mu cancel. A locally riskless
+self-financing position must earn r, leading to the PDE. With dividend yield d:
+  V_t+0.5*sigma^2*S^2*V_SS+(r-d)*S*V_S-r*V=0.
+Terminal condition is the contract payoff. This is not a discrete hedge guarantee.
+
+Let N be the standard normal CDF, phi its density, Dq=exp(-d*tau), Dr=exp(-r*tau).
+  d1=(ln(S/K)+(r-d+0.5*sigma^2)*tau)/(sigma*sqrt(tau))
+  d2=d1-sigma*sqrt(tau)
+  C=S*Dq*N(d1)-K*Dr*N(d2)
+  P=K*Dr*N(-d2)-S*Dq*N(-d1)
+Derivation via Q: split the discounted call expectation into the truncated first
+moment E_Q[S_T*1(S_T>K)] and K*Q(S_T>K). These equal S*exp((r-d)*tau)*N(d1)
+and K*N(d2), respectively. N(d2) is the Q exercise probability, not a physical
+probability; N(d1) is not that same probability.
+
+Greeks (per share of underlying not per contract):
+  Delta_C = Dq*N(d1); Delta_P = Dq*(N(d1)-1)
+  Gamma   = Dq*phi(d1)/(S*sigma*sqrt(tau))
+  Vega    = S*Dq*phi(d1)*sqrt(tau)
+  Theta_C = -S*Dq*phi(d1)*sigma/(2*sqrt(tau))
+            -r*K*Dr*N(d2)+d*S*Dq*N(d1)
+  Theta_P = -S*Dq*phi(d1)*sigma/(2*sqrt(tau))
+            +r*K*Dr*N(-d2)-d*S*Dq*N(-d1)
+  Rho_C   = K*tau*Dr*N(d2); Rho_P=-K*tau*Dr*N(-d2)
+Vega and rho here are per unit decimal change; divide by 100 for one percentage
+point. Theta is derivative with respect to current time, per year; divide by
+365 for a calendar-day approximation. Gamma is change in delta per dollar move.
+Vanna=V_Ssigma, volga=V_sigmasigma. Long standard options have positive gamma and
+vega; theta is often negative, but not always.
+
+Multivariate Taylor approximation:
+  dV ~ Delta*dS + 0.5*Gamma*(dS)^2 + Vega*d_sigma + Theta*dt + Rho*d_r.
+For larger moves add cross terms or fully reprice. Do not confuse the Greek Delta
+with a finite increment. At expiration use payoff; at zero sigma use discounted
+deterministic payoff. Greeks at kinks can be undefined; document conventions.
+
+Reference case: S=K=100, tau=1, r=0.05, d=0, sigma=0.20:
+  C=10.45058357, P=5.57352602, Delta_C=0.63683065,
+  Gamma=0.01876202, Vega=37.52403469 per unit vol.
+Implement a stable normal CDF (e.g. scipy.special.ndtr) and double precision.
+
+5. IMPLIED VOLATILITY AND SURFACES
+----------------------------------
+Historical annualized volatility: sqrt(252)*sample_std(daily log returns), for
+252 trading-day scaling. Implied volatility solves BS(sigma_imp)=market price.
+Newton update: sigma_new=sigma-(BS(sigma)-market)/Vega(sigma).
+Use a bracketed Brent/bisection fallback; near-zero vega is ill-conditioned.
+Validate price bounds, reject stale/crossed quotes and report boundary cases.
+
+A single constant sigma cannot generate the observed cross-strike and maturity
+variation in implied volatility. Equity downside skew often means lower strikes
+have higher IVs. A surface sigma_imp(K,T) is a representation of option prices,
+not directly a forecast of realized volatility. For a fixed maturity, call prices
+must be decreasing and convex in strike; check static arbitrage across maturities
+using appropriate forward/discount normalization. Do not extrapolate recklessly.
+For the first project version, a flat or interpolated surface is a useful baseline
+against which to compare Heston. Calibrate on bid/ask midpoints or robust quotes.
+
+6. HESTON STOCHASTIC VOLATILITY [4,5,6]
+---------------------------------------
+Under Q:
+  dS=(r-d)*S*dt+sqrt(v)*S*dW_S
+  dv=kappa*(theta-v)*dt+xi*sqrt(v)*dW_v
+  d<W_S,W_v>=rho*dt.
+Parameters: v0 initial instantaneous variance; theta long-run variance; kappa
+positive mean-reversion rate; xi nonnegative vol-of-vol; rho in [-1,1].
+Example v0=theta=0.04 (20% initial vol), kappa=2, xi=0.3, rho=-0.7.
+  E[v_t]=theta+(v0-theta)*exp(-kappa*t)
+  half-life=ln(2)/kappa.
+The square root of long-run mean variance is not exactly long-run mean volatility.
+Negative rho typically generates downside skew. Xi increases stochastic variance
+and generally affects smile curvature. These interpretations are qualitative.
+If xi=0 and v0=theta, Heston reduces to constant-volatility GBM. If xi=0 and
+v0!=theta, use the integrated deterministic variance instead.
+
+Correlated normals: Zs=Z1, Zv=rho*Z1+sqrt(1-rho^2)*Z2 for independent standard
+normals. The variance of Zv is 1 and covariance with Zs is rho.
+Feller condition 2*kappa*theta>=xi^2 ensures zero is inaccessible from a positive
+initial variance under usual positive CIR parameters. Failure does not imply
+negative continuous-time variance; it may reach zero. Naive Euler can go negative.
+Do not impose Feller as an unquestioned hard calibration constraint.
+
+Heston PDE (under selected Q parameters):
+  V_t+(r-d)*S*V_S+kappa*(theta-v)*V_v+0.5*v*S^2*V_SS
+    +rho*xi*v*S*V_Sv+0.5*xi^2*v*V_vv-r*V=0.
+The cross term arises from correlated Brownian quadratic covariation.
+Stock-only delta hedging cannot generally eliminate the second risk factor.
+Physical variance dynamics and Q variance dynamics may differ due to volatility
+risk premium. Estimate P for scenario generation; fit Q to tradable option quotes.
+
+Calibration: minimize sum_i w_i*(V_Heston(K_i,T_i;p)-market_i)^2, with
+p=(v0,theta,kappa,xi,rho). Alternatively fit implied vol residuals. Inverse-vega
+weighting of price residuals (squared in the objective) approximates an IV fit;
+cap weights for illiquid or low-vega contracts. Bid/ask-aware loss is another option.
+Use bounded nonlinear least squares, multi-start, parameter scaling, robust filters,
+held-out strikes/maturities, and out-of-time validation. Report fit RMSE and errors
+relative to spreads, runtime, parameter instability and identifiability issues.
+
+7. MONTE CARLO AND FOURIER PRICING [4-9]
+----------------------------------------
+Full-truncation Euler Heston scheme (log stock update):
+  dt=tau/steps; vplus=max(v,0)
+  S_next=S*exp((r-d-0.5*vplus)*dt+sqrt(vplus*dt)*Zs)
+  v_next=v+kappa*(theta-vplus)*dt+xi*sqrt(vplus*dt)*Zv
+Compute both from the old state, not the already-updated variance. Keep raw v
+state but truncate in coefficients. Under P substitute the physical drift and
+variance parameters. The Andersen quadratic-exponential (QE/QE-M) scheme is a
+possible accuracy improvement; implement only after validating full truncation.
+
+For N independent paths and payoff Y_i:
+  price=exp(-r*tau)*mean(Y)
+  SE=exp(-r*tau)*sample_std(Y)/sqrt(N)
+  approximate 95% CI=price +/- 1.96*SE.
+Sampling error decreases like N^(-1/2); time discretization bias is separate.
+Confidence intervals do not account for discretization, calibration or model bias.
+Compare multiple path counts and step sizes against analytical references.
+Variance reduction: antithetic pairs (calculate SE on pair averages), control
+variates (discounted terminal stock has known Q mean S*exp(-d*tau)), randomized
+quasi-Monte Carlo (uncertainty across independent randomizations). Benchmark
+accuracy per second rather than only raw path count.
+
+CPU reference pseudocode:
+  initialize S[paths]=spot, v[paths]=v0; RNG(seed)
+  for each step:
+      generate independent Z1,Z2; correlate as above
+      update S and v using full truncation
+  compute discounted payoff per path; return mean and SE
+Use vectorized NumPy first. For multiple strikes at one maturity reuse terminal
+paths; for multiple maturities retain required snapshots. GPU use independent,
+reproducible random streams; compare distributions and tolerances rather than
+expecting identical floating-point results across devices. Benchmark both
+end-to-end latency and kernel-only time, including transfer and warm-up costs.
+
+Fourier reference pricing: X=log(S_T), phi_X(u)=E_Q[exp(i*u*X)]. The characteristic
+function uniquely determines the distribution. Heston admits exponential-affine
+representation phi_X(u)=exp(i*u*ln(S)+A(u,tau)+B(u,tau)*v0), with Riccati ODEs:
+  B' = 0.5*xi^2*B^2+(rho*xi*i*u-kappa)*B-0.5*(u^2+i*u)
+  A' = i*u*(r-d)+kappa*theta*B, A(0)=B(0)=0.
+One standard integral representation, for appropriate martingale/moment conditions:
+  P2=1/2+(1/pi)*integral_0^infinity Re(exp(-i*u*ln(K))*phi_X(u)/(i*u)) du
+  P1=1/2+(1/pi)*integral_0^infinity Re(exp(-i*u*ln(K))*phi_X(u-i)/
+       (i*u*phi_X(-i))) du
+  C=S*exp(-d*tau)*P1-K*exp(-r*tau)*P2; P by parity.
+Use a stable characteristic-function formulation (see [6,9]); complex-log branch
+continuity, u near zero, integration cutoff, precision and xi->0 handling matter.
+For the first implementation, integrate Riccati ODEs for reference if necessary,
+then use a stable analytical characteristic function for fast pricing/calibration.
+
+Numerical Greeks: Delta=[V(S+h)-V(S-h)]/(2h);
+Gamma=[V(S+h)-2V(S)+V(S-h)]/h^2. Bump v0 for V_v; initial-vol sensitivity is
+2*sqrt(v0)*V_v. This differs from a Black-Scholes implied-vol surface bump.
+Use common random numbers for bumped Monte Carlo evaluations, study bump size vs
+sampling error, and compare against analytical BS Greeks. For a European call
+in a scale-invariant model, pathwise Delta can be estimated via
+exp(-r*tau)*mean(1(S_T>K)*S_T/S0); the payoff kink has probability zero in typical
+nondegenerate models. Gamma requires additional care at payoff discontinuities
+in the derivative; naive second pathwise differentiation is not valid.
+
+8. ORDER BOOKS, EXECUTION AND MARKET MAKING [10-14]
+---------------------------------------------------
+Best bid b=max resting buy price, best ask a=min resting sell price; mid=(a+b)/2,
+spread=a-b. A limit order may rest, execute partially or fully, or be cancelled;
+marketable orders consume opposing liquidity. For price-time priority, best price
+wins, then earliest order at that price. Track queue position, partial fills,
+order IDs, timestamps, tick/lot sizes, latency, cancellations, fees and rebates.
+Buying at bid and selling at ask can capture spread, but a one-sided fill leaves
+inventory risk. Informed traders can select stale quotes (adverse selection).
+An immediate fill edge relative to a model mark is not guaranteed realized P&L.
+
+Order imbalance I=(Qb-Qa)/(Qb+Qa), with top-level bid/ask depths Qb,Qa.
+Simple weighted midpoint=(Qb*a+Qa*b)/(Qb+Qa) = mid + I*spread/2.
+This is a baseline microprice proxy, not a universal fair-value estimator.
+Estimate predictive power and horizon out-of-sample; avoid using own displayed
+orders to manufacture imbalance signals.
+
+Poisson arrivals: count in dt ~ Poisson(lambda*dt), waiting time ~ Exp(lambda).
+P(at least one arrival)=1-exp(-lambda*dt). For state-dependent intensities, sample
+conditional events (or use thinning); fixed steps must allow multiple arrivals.
+A common reduced-form execution model is lambda(delta)=A*exp(-k*delta), where
+delta is quote distance from the reference price. Fit A,k with fill counts and
+time-at-risk at each quote distance (include non-fills); account for queue depth,
+market regime, cancellations and quote placement selection. It is an assumption,
+not a general property of exchanges.
+
+Simplified quoting objective: expected gross edge/time=A*delta*exp(-k*delta).
+Differentiate: A*exp(-k*delta)*(1-k*delta)=0 -> optimal delta=1/k.
+With constant cost c per fill, maximize A*(delta-c)*exp(-k*delta), giving c+1/k
+when admissible. These results ignore inventory, adverse selection and future fills.
+Use separate bid and ask intensity parameters if order flow is asymmetric.
+Do not simulate both independent fills and the same fills through a matching
+engine: use either the reduced-form fill model or generate external marketable
+orders and let the exchange determine executions.
+
+Avellaneda-Stoikov (AS) market making [10]:
+  dM=sigma_M*dW, arithmetic Brownian reference price, sigma_M in price/sqrt(time).
+  objective max E[-exp(-gamma*(X_T+q_T*M_T))], X cash, q signed unit inventory,
+  gamma positive risk aversion, H remaining trading/holding horizon.
+With no future trades, terminal wealth is Gaussian. Its certainty equivalent:
+  CE=X+q*M-0.5*gamma*q^2*sigma_M^2*H.
+Marginal inventory value (reservation price): R=M-q*gamma*sigma_M^2*H.
+A commonly used approximate AS spread is:
+  w=gamma*sigma_M^2*H+(2/gamma)*log(1+gamma/k).
+  bid=R-w/2, ask=R+w/2.
+This is an approximation, not the exact general finite-horizon dynamic optimum.
+Positive q shifts quotes down, discouraging buys and encouraging sells; negative
+q shifts them up. As gamma->0, w/2->1/k; compute with log1p for stability.
+H is a trading horizon, not option maturity. For local GBM stock approximation,
+sigma_M ~ S*sigma. For an option use its own absolute dollar-price risk, not the
+underlying's volatility without conversion. Keep trade units, gamma, k and time
+units consistent. If quoting whole contracts use contract-dollar prices or
+explicitly transform the equations. Round bid down and ask up to tick size;
+apply non-crossing/passive order rules, fees, price bounds and exposure limits.
+
+More advanced stochastic control: choose distances and order sizes to maximize
+expected terminal utility with inventory-dependent jump transitions. The HJB
+contains price diffusion plus bid/ask arrival terms; discrete inventory grids
+allow numerical solution (see [11]). Options require several risk factors and
+portfolio inventory, motivating the extensions in section 9.
+
+9. PORTFOLIO HEDGING AND GREEK-AWARE QUOTING
+------------------------------------------
+Aggregate exposures with signed contract positions n_i and multipliers m_i:
+  Delta_p=h+sum_i n_i*m_i*Delta_i
+  Gamma_p=sum_i n_i*m_i*Gamma_i
+  Vega_p=sum_i n_i*m_i*Vega_i.
+Delta hedge target h*=-sum_i n_i*m_i*Delta_i; trade h*-h shares subject to lots,
+liquidity, costs and limits. Example: short 10 calls with multiplier 100 and
+Delta=0.60 -> -600 delta; buy 600 shares. If each Gamma=0.04 and stock rises $2,
+net delta changes by roughly -80, requiring another 80 shares for neutrality.
+A short-gamma position tends to buy after price increases and sell after falls.
+Stock cannot directly hedge option gamma or vega.
+
+Hedge several Greeks: form exposure matrix A whose columns are dollar/share or
+contract-consistent sensitivities of candidate hedges. Solve A*x=-g for exact
+hedges when feasible, or minimize residual risk + costs under position limits.
+For stock plus two options, columns are (1,0,0), m1*(Delta1,Gamma1,Vega1),
+m2*(Delta2,Gamma2,Vega2). Beware singularity: in Black-Scholes for a common spot,
+volatility and maturity, Vega/Gamma=S^2*sigma*tau, so same-expiry options can be
+collinear in gamma/vega. Use different maturities or different risk factors.
+
+Delta-hedged long-option excess gain (fixed BS pricing volatility, no dividends,
+continuous self-financing hedge, diffusion, no fees):
+  dPi-r*Pi*dt = 0.5*Gamma*S^2*(sigma_real^2-sigma_price^2)*dt.
+This follows from substituting the BS PDE into Ito's expansion for the hedged
+position. It relates gamma-weighted realized variance to pricing variance, not
+simply the difference in full-period realized and implied vol. Discrete hedging,
+jumps, volatility changes, financing and costs change P&L.
+Test hedge intervals and delta bands; frequent hedging reduces directional risk
+but increases fees, spread crossing and market impact.
+
+Proposed research extension (not a proven optimal policy):
+Let g be portfolio exposures, g_i exposures per share-equivalent option, and
+R(g) a dollar-valued inventory risk penalty. For example R(g)=g' W g/2 with
+positive semidefinite W scaled to risk horizon and units. Better: use a factor
+covariance-based risk penalty for linear exposures and scenario repricing for
+nonlinear ones. A simple inventory-adjusted quote for contract multiplier m_i:
+  bid_i=V_i-h_i-[R(g+m_i*g_i)-R(g)]/m_i
+  ask_i=V_i+h_i+[R(g-m_i*g_i)-R(g)]/m_i
+where h_i is the baseline half-spread per share, not the stock position.
+If buying reduces portfolio risk, the bid becomes more aggressive. If selling
+reduces risk, the ask becomes more aggressive. Convex penalties generally add a
+spread for risk creation. Clamp prices and enforce exchange and risk constraints.
+Evaluate risk with outstanding orders and possible simultaneous fills, not only
+current inventory. Consider whether exposures are measured pre- or post-hedge.
+A more realistic optimization uses scenario P&L covariance, order-specific fill
+probabilities, adverse markouts and actual hedge costs.
+
+10. RISK MANAGEMENT AND P&L ATTRIBUTION
+--------------------------------------
+Mark-to-market equity W=X+h*S+sum_i n_i*m_i*V_i. Cash includes every trade,
+transaction fee/rebate, financing, dividend, exercise and settlement flow.
+Net P&L=W_t-W_0 with no external flows. Distinguish model mark, market midpoint
+and liquidation value. Realistic liquidation involves crossing spread and depth.
+For a signed fill quantity dq (positive buy), edge relative to pre-fill mark M:
+  edge=dq*m*(M-execution_price); cash change=-dq*m*execution_price-fee.
+Separate inventory revaluation, spread edge, hedge P&L, fees/funding and residual.
+Use nonoverlapping mark intervals and reconcile exactly to total equity change.
+A post-fill signed markout can measure adverse selection at several horizons;
+keep it diagnostic or avoid double counting it alongside inventory P&L.
+
+Define losses L=-future P&L over an explicitly specified horizon.
+  VaR_alpha=quantile_alpha(L).
+  ES_alpha=(1/(1-alpha))*integral_alpha^1 quantile_u(L) du.
+For continuous distributions ES is conditional mean loss beyond VaR. In discrete
+samples use an appropriate empirical tail average including quantile weights.
+99% VaR is not a maximum loss. For normal return R~N(mu,sigma^2), fixed capital W,
+VaR_99=W*(2.3263479*sigma-mu). With linear factor exposures g and factor-change
+covariance Sigma, variance of dollar P&L=g' Sigma g. This does not capture gamma
+or discontinuous option payoffs. Delta-gamma approximation is a useful benchmark;
+Monte Carlo full repricing under P is preferable for nonlinear scenario risk.
+Under each future P scenario, advance time, simulate spot/volatility state,
+reprice under the scenario's Q pricing inputs and calculate losses. State whether
+inventory is held fixed or future trades/hedges are simulated.
+
+Limits: absolute delta/gamma/vega, gross contracts, per-strike/maturity position,
+margin/funding/cash, outstanding-order exposure, VaR/ES, daily loss, stale quotes.
+Implement pre-trade checks and cancel/disable quoting when limits are reached.
+Stress scenarios: spot jumps up/down, volatility shocks and skew shifts, wider
+spreads, low depth, correlated fills, delayed hedges, downtime and model failure.
+Ensure expiry handling: close or cash-settle synthetic European options at payoff
+on the specified timestamp; if modelling physical settlement book stock/cash legs.
+
+11. SIMULATOR INTERFACE AND EXPERIMENTAL DESIGN
+----------------------------------------------
+Proposed logical API (adapt to actual repository architecture):
+  Contract(symbol, strike, expiry, call_put, multiplier, tick_size)
+  MarketSnapshot(timestamp, underlying_bbo, option_bbo, trades, depth)
+  PricingModel.price(contract, market_inputs) -> per-share price
+  PricingModel.greeks(contract, market_inputs) -> typed sensitivities
+  Strategy.on_market(snapshot, own_positions, own_orders) -> order intents
+  Strategy.on_fill(fill) -> updated state / hedge intents
+  RiskEngine.check(order, positions, outstanding_orders) -> approve/reject
+  Exchange.submit/cancel(order) -> acknowledgements/fills
+  Backtest.run(config, seed) -> immutable event and analytics logs
+Use monotonic timestamps, deterministic event tie-breaking, explicit order state
+transitions and clear trade ownership. Avoid duplicate fills on replay.
+
+Event loop: evolve independent environment -> publish observations -> process
+strategy after decision latency -> risk-check orders -> match after arrival
+latency -> publish fills/acks -> update cash and inventory -> recompute risk and
+hedges. When several events share a timestamp document priority. A strategy must
+never place a trade retrospectively at a quote observed after its decision time.
+
+Environment progression:
+  A. GBM spot, one European option, reduced-form independent fills, fixed spreads.
+  B. Separate synthetic order book with exogenous submissions and cancellations.
+  C. Multiple strikes/maturities, Heston underlying and independently generated
+     option quotes/order flow; hide latent state; introduce noisy observations.
+  D. Informed and liquidity-driven agents, latency, fees, jumps, volatility
+     regimes, liquidity stress and historical replay where data are available.
+Do not let the strategy simply trade against artificially mispriced oracle quotes.
+A market generated by Heston can mechanically favor Heston pricing; explicitly
+include GBM, Heston and misspecified/jump/regime scenarios as separate tests.
+Historical replay is not a perfect counterfactual: own orders may change queues,
+liquidity and prices. State assumptions on market impact and fill reconstruction.
+
+Experiments (compare matched scenarios/seeds; hold other factors fixed):
+  1. Fixed spread vs intensity-optimal vs AS inventory skew.
+  2. Unhedged vs periodic delta hedge vs delta-band hedge; cost/risk frontier.
+  3. Constant BS vs IV-surface BS vs Heston; price errors and trading outcomes.
+  4. Contract-level inventory vs portfolio Greek-aware inventory penalties.
+  5. VaR/ES limits vs simple Greek limits vs no risk controls.
+  6. Midpoint vs imbalance-weighted midpoint; out-of-sample predictive tests.
+  7. CPU vs Metal: runtime, throughput, price error, confidence interval coverage.
+  8. Sensitivity to latency, fees, fill intensity, adverse selection, volatility,
+     calibration noise and market model misspecification.
+Use many independent replications, paired P&L differences with confidence
+intervals, separate calibration/tuning/test windows, and predeclared metrics.
+Shared exogenous randomness is useful, but fills can differ by strategy; avoid
+forcing identical strategy-dependent executions. Store seeds, parameters,
+commit hash, environment/software/hardware and raw result tables.
+
+Metrics: net P&L, mean/std of P&L, Sharpe of consistently sampled capital returns
+(or explicitly labelled P&L Sharpe), maximum drawdown, VaR/ES, inventory variance,
+Greek exposure distribution, hedge turnover/cost, execution rate, realized
+spread, markouts, pricing RMSE, calibration runtime and numerical error.
+Annualization requires consistent sampling and justified scaling; serial
+correlation and short samples can make naive Sharpe unreliable.
+
+12. VALIDATION AND DEVELOPMENT MILESTONES
+-----------------------------------------
+Acceptance tests:
+  [ ] BS reference price and Greeks (section 4), expiry and zero-vol limits.
+  [ ] Put-call parity, bounds, monotonicity in strike, convexity in strike.
+  [ ] Binomial price convergence to BS; exact-terminal GBM MC vs BS.
+  [ ] Implied-vol price/IV round trip and invalid-price handling.
+  [ ] Heston xi=0,v0=theta limit equals BS; correct correlated shock statistics.
+  [ ] CIR mean variance matches formula within sampling/discretization error.
+  [ ] Discounted stock with dividend adjustment has correct Q expectation in
+      admissible benchmark cases; call/put MC parity within statistical error.
+  [ ] Heston MC convergence in paths AND time steps against Fourier reference.
+  [ ] Analytical vs numerical Greeks; common-random-number bump stability.
+  [ ] Correct order priority, partial fills, cancellation, ticks, and latency.
+  [ ] Conservation of cash/positions across executions; no duplicate fills.
+  [ ] Delta hedge reduces first-order exposure; test gap and short-gamma losses.
+  [ ] Risk checks include potential fills of resting orders and expiry.
+  [ ] No look-ahead; reproducibility; every fee/funding cash flow reconciles.
+  [ ] GPU accuracy benchmark vs CPU reference with uncertainty estimates.
+
+Suggested development order (not a rigid deadline):
+  M1: payoff, replication, CRR, BS and Greeks, implied vol; unit tests.
+  M2: GBM paths and self-financing discrete delta hedge; analyze hedging errors.
+  M3: order arrivals, fixed-spread baseline, AS quoting and inventory tracking.
+  M4: Heston CPU full truncation, MC uncertainty, GPU integration and convergence.
+  M5: stable Heston Fourier pricer and calibration, numerical sensitivities.
+  M6: multi-option portfolio hedging, Greek-aware quoting, VaR/ES, stress tests.
+  M7: model robustness experiments, benchmark tables, reproducible research report.
+Keep an independently validated reference before accelerating or optimizing code.
+
+13. RESEARCH BIBLIOGRAPHY (PRIMARY PAPERS AND LEARNING RESOURCES)
+---------------------------------------------------------------
+[1] Black, F. & Scholes, M. (1973). The Pricing of Options and Corporate
+    Liabilities. Journal of Political Economy 81(3), 637-654.
+    https://doi.org/10.1086/260062
+    Use: dynamic replication and the baseline closed-form pricer.
+[2] Merton, R.C. (1973). Theory of Rational Option Pricing. Bell Journal of
+    Economics and Management Science 4(1), 141-183.
+    https://doi.org/10.2307/3003143
+    Use: general no-arbitrage framework and dividends.
+[3] Cox, J.C., Ross, S.A. & Rubinstein, M. (1979). Option Pricing: A Simplified
+    Approach. Journal of Financial Economics 7(3), 229-263.
+    https://doi.org/10.1016/0304-405X(79)90015-1
+    Use: binomial trees and discrete replication.
+[4] Heston, S.L. (1993). A Closed-Form Solution for Options with Stochastic
+    Volatility with Applications to Bond and Currency Options. Review of
+    Financial Studies 6(2), 327-343. https://doi.org/10.1093/rfs/6.2.327
+    Use: stochastic variance, pricing PDE and characteristic function.
+[5] Cox, J.C., Ingersoll, J.E. & Ross, S.A. (1985). A Theory of the Term
+    Structure of Interest Rates. Econometrica 53(2), 385-407.
+    https://doi.org/10.2307/1911242
+    Use: square-root diffusion properties underlying Heston variance.
+[6] Cui, Y., del Bano Rollin, S. & Germano, G. (2017). Full and Fast Calibration
+    of the Heston Stochastic Volatility Model. European Journal of Operational
+    Research 263(2), 625-638. https://discovery.ucl.ac.uk/id/eprint/1552816/
+    Use: stable characteristic functions and calibration.
+[7] Lord, R., Koekkoek, R. & van Dijk, D. (2010). A Comparison of Biased
+    Simulation Schemes for Stochastic Volatility Models. Quantitative Finance
+    10(2), 177-194. https://doi.org/10.1080/14697680802392496
+    Use: full-truncation Euler scheme and numerical bias.
+[8] Andersen, L. (2008). Simple and Efficient Simulation of the Heston
+    Stochastic Volatility Model. Journal of Computational Finance 11(3), 1-42.
+    Use: quadratic-exponential and martingale-corrected schemes.
+[9] Carr, P. & Madan, D. (1999). Option Valuation Using the Fast Fourier
+    Transform. Journal of Computational Finance 2(4), 61-73.
+    Use: alternative Fourier-based pricing and grid methods.
+[10] Avellaneda, M. & Stoikov, S. (2008). High-Frequency Trading in a Limit
+     Order Book. Quantitative Finance 8(3), 217-224.
+     https://doi.org/10.1080/14697680701381228
+     Use: reservation prices, execution intensities, inventory-sensitive spreads.
+[11] Guéant, O., Lehalle, C.-A. & Fernandez-Tapia, J. (2013). Dealing with the
+     Inventory Risk: A Solution to the Market Making Problem. Mathematics and
+     Financial Economics 7, 477-507. https://arxiv.org/abs/1105.3115
+     Use: more advanced market-making control and inventory constraints.
+[12] Cont, R., Stoikov, S. & Talreja, R. (2010). A Stochastic Model for Order
+     Book Dynamics. Operations Research 58(3), 549-563.
+     Use: stochastic order book and execution modeling.
+[13] Stoikov, S. (2018). The Micro-Price: A High-Frequency Estimator of Future
+     Prices. Quantitative Finance 18(12), 1959-1966.
+     Use: order book-based fair-value estimation beyond weighted midpoint.
+[14] Cartea, A., Jaimungal, S. & Penalva, J. (2015). Algorithmic and
+     High-Frequency Trading. Cambridge University Press.
+     Use: execution, market making, stochastic optimal control.
+[15] Shreve, S.E. (2004). Stochastic Calculus for Finance I: The Binomial Asset
+     Pricing Model; II: Continuous-Time Models. Springer.
+     Use: rigorous discrete and continuous-time foundations.
+[16] Hull, J.C. Options, Futures, and Other Derivatives. Pearson (various eds.).
+     Use: accessible derivative pricing, Greeks and hedging reference.
+[17] Glasserman, P. (2004). Monte Carlo Methods in Financial Engineering.
+     Springer. Use: variance reduction, convergence and sensitivity estimation.
+[18] MIT OpenCourseWare, 18.642 Topics in Mathematics with Applications in
+     Finance. https://ocw.mit.edu/courses/18-642-topics-in-mathematics-with-applications-in-finance-fall-2024/
+     Use: free lectures on financial mathematics.
+
+Reading order: [16] -> [3] -> [15] -> [1,2] -> [10] -> [4,7,17] -> [6,8,9]
+-> [11,12,13,14]. Bibliography is a guide to further reading; the notes are
+original explanatory summaries and implementation proposals, not verbatim papers.
+
+END OF RESEARCH NOTES
